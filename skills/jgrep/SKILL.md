@@ -36,6 +36,10 @@ jgrep --functions "ignores a failed rollback" installer.go --json
 jgrep --functions --emit-records src/ -r > functions.jsonl
 ```
 
+For a large file of lines, paragraphs or CSV/JSONL records, add `--pack 16`: many records per call, with
+those near the threshold asked again alone. It is faster and usually cheaper, and decisions stay the same
+to within a rerun. Leave it off when ranking by `-o` scores.
+
 `--estimate` and `--emit-records` are offline and need no key. Estimation reads to EOF, so do not
 use it on endless streams. It reports approximate cost, existing cache hits and errors; it does
 not promise exact billing or predict when match-count limits would stop a paid run.
