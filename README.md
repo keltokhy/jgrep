@@ -416,6 +416,13 @@ whenever stderr is a terminal, it prints what the run cost:
 jgrep: 994 records, 33 matched; 994 calls, 0 cached; 292,839 tokens; $0.0123; 4.6s
 ```
 
+While a longer run works, a terminal also shows a live line, erased before anything is printed over it. It
+never reaches a pipe or a log, and `--no-stats` turns it off:
+
+```
+jgrep: 1,120/1,500 records (75%); 131/s; 3s left; $0.0065, about $0.0087 in all
+```
+
 ### Many lines per call
 
 Most of what a line costs is the fixed overhead of its call. `--pack 16` puts 16 lines in each call,

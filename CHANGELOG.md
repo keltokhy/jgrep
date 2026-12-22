@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.1
+
+- On a terminal, a run longer than half a second shows a live line: records done, speed, time left, cost so
+  far and in all, and where the budget will stop it. It is erased before the matches and at the end, and pipes and logs
+  never see it; `--no-stats` turns it off. Needs `jevkit-runtime` 0.4.5.
+
 ## 0.7.0
 
 - `--pack N` judges N records per call, and asks again alone about any whose packed answer is near the
