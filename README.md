@@ -80,6 +80,7 @@ jgrep -p 0.9 "mentions a specific dollar amount" f.txt  # only confident matches
 jgrep -o -p 0 "the writer is losing sleep" f.txt | sort -rn   # rank every line
 jgrep -e "about economics" -e "about New York" f.txt    # either; add --all for both
 jgrep -C 2 "a line in the middle of a stack trace" app.log   # judged with its neighbours
+jgrep --pack 16 "a complaint about noise" big.txt       # 16 lines per call: faster and cheaper
 jgrep --para "describes an identification strategy" paper.txt
 jgrep --whole "uses a bunching estimator" abstracts/*.txt     # prints matching file names
 jgrep -q "a stack trace" build.log && notify "build broke"
@@ -111,6 +112,7 @@ jgrep --chunks 8000 --json "describes an identification strategy" paper.txt
 | `--estimate` | Read to EOF and preview calls and approximate cost without authentication or API calls. Add `--json` for a single report. |
 | `--emit-records` | Export source-linked JSONL without judging; omit DESCRIPTION. Useful for inspection and other tools. |
 | `--max-chars N` | Maximum characters judged per ordinary record; default 8000. Truncation produces a warning. |
+| `--pack N` | Judge N records per call and ask again, alone, about those left near the threshold ([below](#many-lines-per-call)). For lines, `--para`, `--jsonl` and `--csv`; 16 is a good N. |
 | `--unordered` | Print matches as answers arrive. |
 | `-j N` | Calls in flight. Default 32. |
 | `--budget DOLLARS` | Send no request that would take spending past this. Default 1.00, or `$JEV_BUDGET`; `none` for no limit, 0 to answer only from the cache. |
@@ -414,6 +416,35 @@ whenever stderr is a terminal, it prints what the run cost:
 jgrep: 994 records, 33 matched; 994 calls, 0 cached; 292,839 tokens; $0.0123; 4.6s
 ```
 
+### Many lines per call
+
+Most of what a line costs is the fixed overhead of its call. `--pack 16` puts 16 lines in each call,
+with one question per line. Sharing a call moves the answers the model was unsure of, so
+a packed answer decides only when it is clearly on one side of `-p`: at the default 0.5, below 0.05 or
+above 0.95. Every other line is asked again on its own, exactly as without `--pack` and through the
+same cache.
+
+On all 5,574 messages of the SMS spam set below, on 2026-12-22 through TypeSafe:
+
+| | Precision | Recall | F1 | Calls | Tokens | Cost | Time |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `jgrep` | 0.870 | 0.957 | 0.911 | 5,566 | 1,717,437 | $0.072 | 57 s |
+| `jgrep --pack 16` | 0.875 | 0.954 | 0.913 | 1,550 | 817,645 | $0.034 | 7.5 s |
+
+The run without `--pack` was slowed by 204 retries; the median sample of 1,000 took 6.8 seconds without
+`--pack` and 2.2 with it. `bench/pack.py` compares the two on seven descriptions of 1,000 messages or
+articles each. `--pack 16` decided 26 of the 7,000 differently, and running plain jgrep a second time
+decided 28 differently, because answers near the threshold move a little on their own. It changed
+none of 150 clear decisions, and none of 500 deliberately borderline ones (4 in an earlier run, where
+rerunning plain jgrep changed 2)
+([results](https://github.com/keltokhy/jgrep/blob/main/docs/benchmarks/pack-2026-12-22.json)).
+
+The saving depends on the description. "News about sports" left 6% of articles to ask again and used 63%
+fewer tokens; "reports bad news" left 70% and saved no tokens, though it still finished in half the time.
+`--estimate --pack 16` assumes 35%. With `-o`, a line shows the probability that decided it, packed or
+alone; for a ranking where the scores matter, leave `--pack` off. On `tail -f`, a window waits at most
+0.2 seconds to fill. `--pack` does not combine with `-C`, `--diff`, `--functions`, `--chunks` or `--whole`.
+
 ## How well does it work
 
 Three benchmarks on public labeled text, run on 2026-09-18 with Jev 1.13 through OpenRouter.
@@ -511,9 +542,11 @@ Things to know:
 uv sync && uv run pytest        # offline tests using a fake API and local HTTP server; no key
 uv run python bench/phrasing.py # live; costs about a cent
 uv run python bench/accuracy.py prepare && uv run python bench/accuracy.py spam   # also: news, llm
+uv run python bench/pack.py    # live; about fifteen cents, after accuracy.py prepare
 ```
 
 `src/jgrep/inputs.py` handles file discovery, structured records, and document passages.
+`src/jgrep/pack.py` groups records into calls for `--pack` and decides which to ask again.
 `src/jgrep/core.py` names the providers jgrep offers. Everything between a question and its
 answer (API backends, retries inside a time budget, the cache, in-flight deduplication, the
 budget, the streaming engine, the shared flags and the run record) is the shared runtime described

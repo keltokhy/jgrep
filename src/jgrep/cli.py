@@ -40,6 +40,7 @@ from . import __version__
 from .core import PROVIDERS
 from .diff_context import describe, tally
 from .inputs import STDIN, Record, discover, records
+from .pack import judge_window, packed_question, windows
 
 MAX_ERRORS_SHOWN = 10
 DEFAULT_BUDGET = 1.0  # dollars; a grep-shaped command that bills per line needs a seat belt
@@ -144,6 +145,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("-C", "--context", type=int, default=0, metavar="N",
                     help="also show Jev the N records either side of each one; the decision, and what is "
                          "printed, is still one record at a time")
+    ap.add_argument("--pack", type=int, metavar="N",
+                    help="judge N records per call, and ask again alone about those left near the threshold: "
+                         "several times faster and cheaper on large inputs (16 is a good N)")
     ap.add_argument("--unordered", action="store_true", help="print matches as answers arrive, not in input order")
     ap.add_argument("--max-chars", type=int, default=8000, metavar="N",
                     help="judge only the first N characters of a record (default 8000)")
@@ -242,12 +246,13 @@ async def run(args, descriptions: list[str], files: list[str], jev: Client, out,
     # independently of the next file, including when its reader is a live pipe.
     per_file = args.max_count is not None or args.files_with_matches or (args.csv and not args.json)
     groups = [[f] for f in (files or ["-"])] if per_file else [files]
-    seen = matched = errors = with_function = 0
+    seen = matched = errors = with_function = asked_again = 0
     try:
         for group in groups:
             result = await scan(args, descriptions, group, jev, out, err, show_file)
             seen += result["seen"]
             matched += result["matched"]
+            asked_again += result["asked_again"]
             with_function += result["function_context"].get("with_context", 0)
             errors += result["errors"] + bool(result["fatal"]) + result["over_budget"]
             if result["fatal"] or result["over_budget"] or (args.quiet and matched) or result["broken_pipe"]:
@@ -255,7 +260,7 @@ async def run(args, descriptions: list[str], files: list[str], jev: Client, out,
     finally:
         await jev.close()
     records = f"{seen:,} records" + (f" ({with_function:,} with function context)" if args.function_context else "")
-    args.summary = f"{records}, {matched:,} matched"
+    args.summary = f"{records}, {matched:,} matched" + (f", {asked_again:,} asked again alone" if args.pack else "")
     if args.quiet and matched:
         return 0
     return 2 if errors else 0 if matched else 1
@@ -275,24 +280,62 @@ async def scan(args, descriptions: list[str], files: list[str], jev: Client, out
     counts: dict[int, int] = {}
     headers: set[int] = set()
     s = {"seen": 0, "matched": 0, "errors": 0, "fatal": None, "over_budget": False, "broken_pipe": False,
-         "truncated": 0, "function_context": {}}
+         "truncated": 0, "function_context": {}, "asked_again": 0}
+    packed_questions = {f"d{i}": packed_question(d) for i, d in enumerate(descriptions)}
 
     def read(stop):
         stream = records(files, args, stop)
+        if args.pack:
+            return windows(stream, args.pack)
         return contextual(stream, args.context) if args.context else stream
+
+    def note_truncation(rec: Record) -> None:
+        if not (args.chunks or args.diff or args.functions) and any(
+                len(t) > args.max_chars for t in (rec.text, *rec.before, *rec.after)):
+            s["truncated"] += 1
+
+    def decision(ps: list[float]) -> tuple[float, list[float]]:
+        return min(ps) if args.all else max(ps), ps
 
     async def judge(rec):
         if isinstance(rec, str):  # a file that could not be read, reported in its place
             return rec
-        if not (args.chunks or args.diff or args.functions) and any(
-                len(t) > args.max_chars for t in (rec.text, *rec.before, *rec.after)):
-            s["truncated"] += 1
+        note_truncation(rec)
         if not rec.text.strip():
             return 0.0, [0.0] * len(questions)
         asked = asked_for(rec, questions, function_questions)
         answers = await jev.ask(state(rec, args), asked)
-        ps = [q.value(answers[qid]) for qid, q in asked.items()]
-        return min(ps) if args.all else max(ps), ps
+        return decision([q.value(answers[qid]) for qid, q in asked.items()])
+
+    async def judge_packed(window: list) -> list:
+        """One value or error per record of the window. Pictures and blank lines are never packed."""
+        texts = {str(i): state(rec, args) for i, rec in enumerate(window)
+                 if isinstance(rec, Record) and not rec.image and rec.text.strip()}
+        for i in texts:
+            note_truncation(window[int(i)])
+        found, again = await judge_window(jev, texts, questions, packed_questions, args) if texts else ({}, 0)
+        s["asked_again"] += again
+
+        async def one(i, rec):
+            if (ps := found.get(str(i))) is not None:
+                return ps if isinstance(ps, Exception) else decision(ps)
+            try:
+                return await judge(rec)
+            except (JevError, JevBudgetExceeded) as error:
+                return error
+
+        return await asyncio.gather(*(one(i, rec) for i, rec in enumerate(window)))
+
+    async def judged(results):
+        """(record, value, error) for each record, whether it was judged alone or in a window."""
+        async for outcome in results:
+            if not args.pack or outcome.item is None:
+                yield outcome.item, outcome.value, outcome.error
+                continue
+            values = [outcome.error] * len(outcome.item) if outcome.error is not None else outcome.value
+            for rec, value in zip(outcome.item, values, strict=True):
+                failed = isinstance(value, BaseException)
+                yield rec, None if failed else value, value if failed else None
 
     def complain(message: str) -> None:
         s["errors"] += 1
@@ -317,15 +360,14 @@ async def scan(args, descriptions: list[str], files: list[str], jev: Client, out
                 return True
         return bool(args.quiet or args.files_with_matches or (args.max_count and s["matched"] >= args.max_count))
 
-    async with ordered_map(read, judge, concurrency=args.concurrency, ordered=not args.unordered,
+    async with ordered_map(read, judge_packed if args.pack else judge, concurrency=args.concurrency, ordered=not args.unordered,
                            urgent=(JevFatal, JevBudgetExceeded)) as results:
-        async for outcome in results:
-            rec, error = outcome.item, outcome.error
+        async for rec, value, error in judged(results):
             if rec is None:  # the reader itself failed
                 complain(f"input reader: {type(error).__name__}: {error}")
                 break
-            if isinstance(outcome.value, str):
-                complain(outcome.value)
+            if isinstance(value, str):
+                complain(value)
                 continue
             if isinstance(error, JevFatal):
                 s["fatal"] = str(error)
@@ -339,7 +381,7 @@ async def scan(args, descriptions: list[str], files: list[str], jev: Client, out
                 detail = str(error) if isinstance(error, JevError) else f"{type(error).__name__}: {error}"
                 complain(f"{rec.file}:{rec.lineno}: {detail}")
                 continue
-            if emit(rec, *outcome.value):
+            if emit(rec, *value):
                 break
 
     print_counts(args, files, counts, out, show_file)
@@ -393,6 +435,11 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
         (not args.images or not (args.jsonl or args.csv or args.diff or args.functions or args.para
                                  or args.whole or args.chunks or args.context),
          "--images cannot be combined with --jsonl, --csv, --diff, --functions, --para, --whole, --chunks or -C"),
+        (args.pack is None or args.pack >= 2, "--pack must be at least 2"),
+        (not args.pack or not (args.context or args.diff or args.functions or args.chunks or args.whole or args.images),
+         "--pack cannot be combined with -C, --diff, --functions, --chunks, --whole or --images"),
+        (not args.pack or not any("{slot}" in d for d in descriptions),
+         "--pack cannot use a description that contains {slot}"),
         (not args.field or args.jsonl or args.csv, "--field requires --jsonl or --csv"),
         (not (args.jsonl or args.csv) or not (args.para or args.whole or args.chunks),
          "structured input cannot be combined with --para, --whole or --chunks"),
@@ -449,7 +496,7 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
         code, args.summary = 130, "interrupted"
     record = record_run.record(jev, fields={
         "descriptions": descriptions, "threshold": args.threshold, "all": args.all,
-        "invert": args.invert_match, "files": files, "max_chars": args.max_chars, "summary": args.summary})
+        "invert": args.invert_match, "files": files, "max_chars": args.max_chars, "pack": args.pack, "summary": args.summary})
     for warning in run_warnings(record):
         print(f"jgrep: {warning}", file=err)
     if args.record:
@@ -469,7 +516,7 @@ def offline_run(args, descriptions, files, discovery_errors, budget, out, err):
     try:
         if args.estimate:
             questions, function_questions = ask(descriptions, args)
-            result = estimate(stream, args, questions, state, function_questions, budget)
+            result = estimate(stream, args, questions, state, function_questions, budget, descriptions)
             result["errors"] = discovery_errors + result["errors"]
             if args.json:
                 print(json.dumps(result, ensure_ascii=False), file=out)
