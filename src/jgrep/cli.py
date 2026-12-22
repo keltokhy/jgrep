@@ -22,7 +22,7 @@ import time
 from collections import deque
 from dataclasses import replace
 
-from jevkit_runtime import Client, Image, JevBudgetExceeded, JevError, JevFatal, Noul, Run
+from jevkit_runtime import Client, Image, JevBudgetExceeded, JevError, JevFatal, Noul, Progress, Run
 from jevkit_runtime.cli import (
     Parser,
     UsageError,
@@ -39,7 +39,7 @@ from jevkit_runtime.stream import ordered_map
 from . import __version__
 from .core import PROVIDERS
 from .diff_context import describe, tally
-from .inputs import STDIN, Record, discover, records
+from .inputs import STDIN, Record, discover, is_image, records
 from .pack import judge_window, packed_question, windows
 
 MAX_ERRORS_SHOWN = 10
@@ -238,7 +238,8 @@ def render(rec: Record, p: float, ps: list[float], args, show_file: bool) -> str
     return body + ("\n" if args.para and not (args.whole or args.files_with_matches) else "")
 
 
-async def run(args, descriptions: list[str], files: list[str], jev: Client, out, err) -> int:
+async def run(args, descriptions: list[str], files: list[str], jev: Client, out, err,
+              progress: Progress | None = None) -> int:
     preserve_records = (args.csv or args.jsonl) and not args.count
     show_file = not args.no_filename and (args.with_filename or
                 (not preserve_records and (len(files) > 1 or args.recursive or args.chunks or args.functions)))
@@ -249,7 +250,7 @@ async def run(args, descriptions: list[str], files: list[str], jev: Client, out,
     seen = matched = errors = with_function = asked_again = 0
     try:
         for group in groups:
-            result = await scan(args, descriptions, group, jev, out, err, show_file)
+            result = await scan(args, descriptions, group, jev, out, err, show_file, progress)
             seen += result["seen"]
             matched += result["matched"]
             asked_again += result["asked_again"]
@@ -274,7 +275,8 @@ def print_counts(args, files: list[str], counts: dict[int, int], out, show_file:
         out.flush()
 
 
-async def scan(args, descriptions: list[str], files: list[str], jev: Client, out, err, show_file: bool) -> dict:
+async def scan(args, descriptions: list[str], files: list[str], jev: Client, out, err, show_file: bool,
+               progress: Progress | None = None) -> dict:
     """Judge one group of files as the runtime's stream: read on a thread, judged -j at a time, in order."""
     questions, function_questions = ask(descriptions, args)
     counts: dict[int, int] = {}
@@ -376,6 +378,8 @@ async def scan(args, descriptions: list[str], files: list[str], jev: Client, out
                 s["over_budget"] = True
                 break
             s["seen"] += 1
+            if progress:
+                progress.advance()
             tally(s["function_context"], rec)
             if error is not None:
                 detail = str(error) if isinstance(error, JevError) else f"{type(error).__name__}: {error}"
@@ -491,7 +495,11 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
     record_run = Run("jgrep", __version__)
     t0 = time.perf_counter()
     try:
-        code = asyncio.run(run(args, descriptions, files, jev, out, err))
+        with Progress("jgrep", unit="records", err=err, show=args.stats is not False) as progress:
+            progress.attach(jev)
+            if progress.showing:
+                progress.total = line_total(files, args)
+            code = asyncio.run(run(args, descriptions, files, jev, progress.over(out), progress.over(err), progress))
     except KeyboardInterrupt:
         code, args.summary = 130, "interrupted"
     record = record_run.record(jev, fields={
@@ -505,6 +513,31 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
     if show_stats(args, err):
         print(f"jgrep: {args.summary}; {stats_line(jev, time.perf_counter() - t0)}", file=err)
     return 2 if discovery_errors and code in (0, 1) and not (args.quiet and code == 0) else code
+
+
+def line_total(files: list[str], args) -> int | None:
+    """How many records a line-by-line run over regular files will read, for the progress line; None when only
+    reading and parsing the input can say."""
+    if any((args.images, args.recursive, args.para, args.whole, args.chunks, args.jsonl, args.csv, args.diff,
+            args.functions, args.quiet, args.files_with_matches, args.max_count is not None)):
+        return None     # the last three may stop before the end
+    total = 0
+    try:
+        for name in files:
+            if is_image(name):
+                total += 1
+                continue
+            if not os.path.isfile(name):    # standard input, a pipe or a device can be read only once
+                return None
+            last = b"\n"
+            with open(name, "rb") as f:
+                while block := f.read(1 << 20):
+                    total += block.count(b"\n")
+                    last = block[-1:]
+            total += last != b"\n"
+    except OSError:
+        return None
+    return total or None
 
 
 def offline_run(args, descriptions, files, discovery_errors, budget, out, err):

@@ -107,7 +107,7 @@ wheels = [
 
 [[package]]
 name = "jev-grep"
-version = "0.7.0"
+version = "0.7.1"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -154,7 +154,7 @@ dev = [
 
 [[package]]
 name = "jevkit-runtime"
-version = "0.4.3"
+version = "0.4.5"
 source = { editable = "../jevkit-core" }
 dependencies = [
     { name = "httpx" },
