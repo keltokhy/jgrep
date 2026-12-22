@@ -1,7 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
+- `--pack N` judges N records per call, and asks again alone about any whose packed answer is near the
+  threshold, so decisions stay those of one record per call to within what rerunning jgrep changes.
+  `--pack 16` read the 5,574-message spam benchmark for half the cost, in 7.5 seconds instead of 57. For lines,
+  `--para`, `--jsonl` and `--csv`; `--estimate` previews it, and `bench/pack.py` measures it
+  ([#8](https://github.com/keltokhy/jgrep/issues/8)).
 - Images, experimental: a PNG or JPEG file named on the command line is judged as a picture and a
   match prints its name. `--images` reads image paths from text input and lets `-r` include images.
   Needs `jevkit-runtime` 0.4.3 and the new `images` extra (`jev-grep[images]`).
